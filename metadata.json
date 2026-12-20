@@ -1,0 +1,6 @@
+{
+  "name": "Cutline",
+  "description": "Decode video cuts, pacing, audio beats, sound design, and visual-to-audio sync points from YouTube URLs or local video files.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
