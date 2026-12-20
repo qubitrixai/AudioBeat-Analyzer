@@ -1302,3 +1302,86 @@ export async function extractThumbnailsAndColour(
     reelColour: summarizeReelColour(colourByShot),
   };
 }
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Decodes the audio track of a local video/audio file into a compact mono 16 kHz
+ * 16-bit PCM WAV (base64) for the single full-clip Audio-First Gemini pass.
+ * Returns null if the file has no decodable audio track or exceeds 8 MB.
+ */
+export async function encodeFileAudioToMonoWavBase64(
+  file: File,
+  targetSampleRate = 16000
+): Promise<{ base64: string; mimeType: 'audio/wav'; sizeBytes: number } | null> {
+  try {
+    const arrayBuf = await file.arrayBuffer();
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    let decoded: AudioBuffer;
+    try {
+      decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+    } finally {
+      await ctx.close();
+    }
+    if (!decoded || decoded.length === 0 || decoded.duration <= 0.1) return null;
+
+    // Resample to mono targetSampleRate via OfflineAudioContext
+    const outLength = Math.max(1, Math.floor(decoded.duration * targetSampleRate));
+    const offline = new OfflineAudioContext(1, outLength, targetSampleRate);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const mono = await offline.startRendering();
+    const samples = mono.getChannelData(0);
+
+    const dataBytes = samples.length * 2;
+    const totalBytes = 44 + dataBytes;
+    if (totalBytes > 8 * 1024 * 1024) return null;
+
+    const wav = new ArrayBuffer(totalBytes);
+    const view = new DataView(wav);
+    const writeStr = (offset: number, s: string) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true); // PCM chunk size
+    view.setUint16(20, 1, true); // PCM format
+    view.setUint16(22, 1, true); // Mono
+    view.setUint32(24, targetSampleRate, true);
+    view.setUint32(28, targetSampleRate * 2, true); // byte rate
+    view.setUint16(32, 2, true); // block align
+    view.setUint16(34, 16, true); // bits per sample
+    writeStr(36, 'data');
+    view.setUint32(40, dataBytes, true);
+
+    let offset = 44;
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+
+    return {
+      base64: uint8ToBase64(new Uint8Array(wav)),
+      mimeType: 'audio/wav',
+      sizeBytes: totalBytes,
+    };
+  } catch {
+    return null;
+  }
+}

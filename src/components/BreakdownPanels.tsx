@@ -215,11 +215,22 @@ export function ShotListPanel({
                     {!isMeasured ? (
                       'not measured'
                     ) : cut.actionPeakSec !== null ? (
-                      <div>
+                      <div className="space-y-0.5">
                         <div>{cut.actionPeakSec.toFixed(2)}s</div>
                         {cut.actionPeakOffsetMs !== null && (
                           <div className={`text-[10px] ${cut.actionPeakOnBeat ? 'text-teal-300' : 'text-[#64748B]'}`}>
-                            {formatOffsetMs(cut.actionPeakOffsetMs)}
+                            beat {formatOffsetMs(cut.actionPeakOffsetMs)}
+                            {cut.actionPeakBarOffsetMs !== null
+                              ? ` · bar ${formatOffsetMs(cut.actionPeakBarOffsetMs)}`
+                              : ''}
+                          </div>
+                        )}
+                        {cut.actionPeakLyric && (
+                          <div
+                            className="text-[10px] font-sans text-sky-300 max-w-[165px] truncate"
+                            title={cut.actionPeakLyric}
+                          >
+                            &ldquo;{cut.actionPeakLyric}&rdquo;
                           </div>
                         )}
                       </div>
@@ -340,6 +351,21 @@ export function AudioLoudnessPanel({
               </div>
 
               <div className="space-y-3 text-xs">
+                <div>
+                  <div className="flex justify-between mb-1">
+                    <span className="text-[#E8ECF2]">Action Peaks On-Beat (impact frames)</span>
+                    <span className="font-mono tabular-nums text-amber-300 font-semibold">
+                      {(m.sync.actionPeakOnBeatPercent ?? 0).toFixed(1)}% ({m.sync.actionPeakOnBeatCount ?? 0}/{m.sync.actionPeakTotal ?? 0})
+                    </span>
+                  </div>
+                  <div className="h-2.5 rounded-full bg-white/[0.06] overflow-hidden">
+                    <div
+                      className="h-full bg-amber-400"
+                      style={{ width: `${Math.min(100, m.sync.actionPeakOnBeatPercent ?? 0)}%` }}
+                    />
+                  </div>
+                </div>
+
                 <div>
                   <div className="flex justify-between mb-1">
                     <span className="text-[#E8ECF2]">Measured Cuts On-Beat</span>

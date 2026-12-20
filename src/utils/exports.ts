@@ -3,6 +3,7 @@ import {
   buildProvenanceJsonPayload,
   formatDurationCompact,
   formatOffsetMs,
+  getLyricPhraseAtTime,
   getRecordSourceLabel,
 } from './format';
 
@@ -385,6 +386,76 @@ export function exportJsonFull(record: DissectionRecord) {
   const payload = buildProvenanceJsonPayload(record);
   downloadBlob(
     `${slugify(record.title)}-cutline.json`,
+    new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+  );
+}
+
+/**
+ * Single AI-assistant-ready JSON ("Export for Claude") combining:
+ * measured data (with source+confidence), AI data (with source+confidence),
+ * action peaks × beats × lyrics summary, verifier checks/flags, case study,
+ * bar-based template, and model + token usage.
+ */
+export function buildClaudeExportPayload(record: DissectionRecord) {
+  const base = buildProvenanceJsonPayload(record);
+  const m = record.measured;
+
+  const actionPeaksWithLyrics = m
+    ? m.cuts.map((c) => ({
+        cutIndex: c.index,
+        cutStartSec: c.timestampSec,
+        cutEndSec: c.endSec,
+        actionPeakSec: c.actionPeakSec,
+        actionPeakMotion: c.actionPeakMotion,
+        actionPeakOffsetMs: c.actionPeakOffsetMs,
+        actionPeakBarOffsetMs: c.actionPeakBarOffsetMs,
+        actionPeakOnBeat: c.actionPeakOnBeat,
+        lyricPhraseAtPeak: getLyricPhraseAtTime(record, c.actionPeakSec),
+        source: 'measured' as const,
+        confidence: c.confidence,
+      }))
+    : [];
+
+  return {
+    schemaVersion: 'cutline-claude-v4',
+    exportedAt: new Date().toISOString(),
+    assistantBrief:
+      'Every field is labeled "source": "measured" (computed in browser DSP code — truth) or "source": "ai" (Gemini Watch + Listen). Measured values always override conflicting AI claims; see checks.flags.',
+    model: {
+      tier: record.modelTier ?? null,
+      modelId: record.modelUsed ?? record.ai?.model ?? null,
+      audioFirstCompleted: Boolean(record.audioFirstCompleted),
+      tokenUsage: record.tokenUsage ?? null,
+    },
+    media: base.media,
+    context: base.context,
+    contextRatios: base.contextRatios,
+    syncComparison: m
+      ? {
+          toleranceMs: 60,
+          actionPeaksOnBeatPercent: m.sync.actionPeakOnBeatPercent,
+          cutsOnBeatPercent: m.sync.onBeatPercent,
+          randomBaselinePercent: m.sync.randomBaselinePercent,
+          cutsDeltaVsRandomPercent: m.sync.deltaVsRandomPercent,
+          actionPeaksDeltaVsRandomPercent:
+            Math.round((m.sync.actionPeakOnBeatPercent - m.sync.randomBaselinePercent) * 10) / 10,
+          source: 'measured' as const,
+          confidence: m.sync.confidence,
+        }
+      : null,
+    actionPeaksWithLyrics,
+    measured: base.measured,
+    ai: base.ai,
+    checks: record.verification ?? null,
+    caseStudy: record.caseStudy ?? null,
+    template: record.template ?? null,
+  };
+}
+
+export function exportForClaudeJson(record: DissectionRecord) {
+  const payload = buildClaudeExportPayload(record);
+  downloadBlob(
+    `${slugify(record.title)}-for-claude.json`,
     new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
   );
 }

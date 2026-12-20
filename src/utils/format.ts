@@ -473,3 +473,17 @@ export function removeFromHistory(id: string): DissectionRecord[] {
   }
   return next;
 }
+
+/**
+ * Returns the lyric phrase currently playing at timeSec (or null if none overlaps).
+ */
+export function getLyricPhraseAtTime(
+  record: DissectionRecord | null | undefined,
+  timeSec: number | null | undefined
+): string | null {
+  if (!record?.ai?.lyricPhrases?.length || timeSec === null || timeSec === undefined) return null;
+  const match = record.ai.lyricPhrases.find(
+    (lp) => timeSec >= lp.startSec - 0.08 && timeSec <= lp.endSec + 0.12
+  );
+  return match?.text?.trim() || null;
+}

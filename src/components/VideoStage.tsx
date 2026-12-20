@@ -68,6 +68,7 @@ export interface UnifiedCutItem {
   actionPeakOffsetMs: number | null;
   actionPeakBarOffsetMs: number | null;
   actionPeakOnBeat: boolean | null;
+  actionPeakLyric?: string | null;
   diffScore: number | null;
   source: 'measured' | 'ai';
   confidence?: ConfidenceLevel;
@@ -560,11 +561,26 @@ export function VideoStage({
                     {!record.measured
                       ? 'not measured'
                       : activeCut.actionPeakSec !== null
-                      ? `${activeCut.actionPeakSec.toFixed(2)}s${
-                          activeCut.actionPeakOffsetMs !== null
-                            ? ` (${formatOffsetMs(activeCut.actionPeakOffsetMs)})`
-                            : ''
-                        }`
+                      ? (
+                        <div className="space-y-0.5">
+                          <div>
+                            {activeCut.actionPeakSec.toFixed(2)}s
+                            {activeCut.actionPeakOffsetMs !== null
+                              ? ` (${formatOffsetMs(activeCut.actionPeakOffsetMs)})`
+                              : ''}
+                          </div>
+                          {activeCut.actionPeakBarOffsetMs !== null && (
+                            <div className="text-[10px] text-[#788296]">
+                              bar {formatOffsetMs(activeCut.actionPeakBarOffsetMs)}
+                            </div>
+                          )}
+                          {activeCut.actionPeakLyric && (
+                            <div className="text-[10px] font-sans text-sky-300 leading-snug truncate" title={activeCut.actionPeakLyric}>
+                              &ldquo;{activeCut.actionPeakLyric}&rdquo;
+                            </div>
+                          )}
+                        </div>
+                      )
                       : '—'}
                   </div>
                 </div>

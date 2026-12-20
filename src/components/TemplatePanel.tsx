@@ -65,6 +65,7 @@ export function TemplatePanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           niche: trimmed,
+          modelTier: record.modelTier,
           beatSheet: tpl.beatSheet,
         }),
       });
@@ -128,7 +129,7 @@ export function TemplatePanel({
             Reusable Template &amp; Beat Sheet
           </h2>
           <p className="text-xs text-[#8B95A7] mt-0.5 font-mono">
-            {tpl.beatSheet.length} slots · {tpl.rules.length} evidence-linked rules · source: ai
+            {tpl.beatSheet.length} {tpl.barBased ? 'measured bars' : 'slots'} · {tpl.rules.length} evidence-cited rules · source: ai
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -212,7 +213,7 @@ export function TemplatePanel({
           <thead>
             <tr className="border-b border-white/[0.08] bg-[#0F1218] text-[11px] font-medium text-[#788296]">
               <th className="py-2.5 pl-4 pr-2 w-20">Time</th>
-              <th className="py-2.5 px-2 w-24">Beat / Bar</th>
+              <th className="py-2.5 px-2 w-24">Bar #</th>
               <th className="py-2.5 px-2 w-32">Lyric Phrase</th>
               <th className="py-2.5 px-2 w-36">Action Type</th>
               <th className="py-2.5 px-2 w-28">Shot Type</th>
@@ -224,12 +225,14 @@ export function TemplatePanel({
             </tr>
           </thead>
           <tbody className="divide-y divide-white/[0.06]">
-            {tpl.beatSheet.map((row) => (
-              <tr key={row.second} className="hover:bg-white/[0.02]">
+            {tpl.beatSheet.map((row, idx) => (
+              <tr key={row.barNumber ? `bar-${row.barNumber}` : `slot-${row.second}-${idx}`} className="hover:bg-white/[0.02]">
                 <td className="py-2 pl-4 pr-2 font-mono tabular-nums text-white whitespace-nowrap">
                   {row.timeLabel}
                 </td>
-                <td className="py-2 px-2 font-mono text-teal-300 whitespace-nowrap">{row.beatBar}</td>
+                <td className="py-2 px-2 font-mono text-teal-300 whitespace-nowrap">
+                  {row.barNumber ? `Bar ${row.barNumber}` : row.beatBar}
+                </td>
                 <td className="py-2 px-2 text-[#CBD5E1]">{row.lyricPhrase}</td>
                 <td className="py-2 px-2 text-[#E8ECF2]">{row.actionType}</td>
                 <td className="py-2 px-2 text-[#94A3B8]">{row.shotType}</td>

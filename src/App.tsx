@@ -22,9 +22,13 @@ import type {
   CaseStudyBundle,
   DissectionRecord,
   FrameThumbnailMap,
+  ModelTier,
   RecordOrigin,
   ReelContext,
   TemplateBundle,
+  TokenUsageCall,
+  TokenUsageSummary,
+  VerificationBundle,
 } from './types/dissection';
 import {
   buildProvenanceJsonPayload,
@@ -34,6 +38,7 @@ import {
   formatDurationCompact,
   formatOffsetMs,
   formatTimecode,
+  getLyricPhraseAtTime,
   getRecordSourceLabel,
   loadHistory,
   removeFromHistory,
@@ -43,6 +48,7 @@ import {
   exportBeatSheetCsv,
   exportCaseStudyMarkdown,
   exportContactSheetPng,
+  exportForClaudeJson,
   exportJsonFull,
   exportPalettePng,
 } from './utils/exports';
@@ -51,9 +57,19 @@ import {
   computeContextRatios,
   computeSyncMetrics,
   detectCutsFromDiffs,
+  encodeFileAudioToMonoWavBase64,
   extractThumbnailsAndColour,
   runFullBrowserMeasurement,
 } from './utils/dspMeasurement';
+import {
+  MODEL_OPTION_LIST,
+  MODEL_OPTIONS,
+  estimateRunCost,
+  formatTokensCompact,
+  formatUsd,
+  loadSavedModelTier,
+  saveModelTier,
+} from './utils/models';
 import { VideoStage, type UnifiedCutItem } from './components/VideoStage';
 import { SyncTimeline } from './components/SyncTimeline';
 import {
@@ -65,9 +81,10 @@ import {
 import { CaseStudyPanel } from './components/CaseStudyPanel';
 import { TemplatePanel } from './components/TemplatePanel';
 import { CompareLibraryPanel } from './components/CompareLibraryPanel';
+import { ChecksPanel } from './components/ChecksPanel';
 
 type InputMode = 'upload' | 'capture' | 'youtube';
-type ActiveTab = 'shots' | 'audio' | 'layers' | 'recipe';
+type ActiveTab = 'shots' | 'audio' | 'layers' | 'checks' | 'recipe';
 type WorkspaceView = 'input' | 'studio' | 'casestudy' | 'template' | 'library';
 
 const MAX_UPLOAD_BYTES = 26 * 1024 * 1024;
@@ -103,6 +120,7 @@ export default function App() {
 
   const [sensitivity, setSensitivity] = useState(DEFAULT_SENSITIVITY);
   const [aiFps, setAiFps] = useState(DEFAULT_AI_FPS);
+  const [modelTier, setModelTier] = useState<ModelTier>(() => loadSavedModelTier());
   const [showOptions, setShowOptions] = useState(false);
 
   const [isMeasuring, setIsMeasuring] = useState(false);
@@ -111,6 +129,8 @@ export default function App() {
 
   const [isAnnotating, setIsAnnotating] = useState(false);
   const [annotateStatus, setAnnotateStatus] = useState('');
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [verifyStatus, setVerifyStatus] = useState('');
   const [isGeneratingCaseStudy, setIsGeneratingCaseStudy] = useState(false);
   const [caseStudyStatus, setCaseStudyStatus] = useState('');
   const [isYoutubeLoading, setIsYoutubeLoading] = useState(false);
@@ -257,6 +277,7 @@ export default function App() {
           actionPeakOffsetMs: c.actionPeakOffsetMs ?? null,
           actionPeakBarOffsetMs: c.actionPeakBarOffsetMs ?? null,
           actionPeakOnBeat: c.actionPeakOnBeat ?? null,
+          actionPeakLyric: getLyricPhraseAtTime(record, c.actionPeakSec),
           diffScore: c.diffScore,
           source: 'measured',
           confidence: c.confidence,
@@ -417,20 +438,143 @@ export default function App() {
     setSelectedFile(file);
   };
 
+  const appendUsageCall = (
+    existing: TokenUsageSummary | undefined,
+    call: TokenUsageCall,
+    tierFallback: ModelTier,
+    estCostUsd?: number
+  ): TokenUsageSummary => {
+    const prevCalls = existing?.calls ?? [];
+    const calls = [...prevCalls, call];
+    const inputTokens = calls.reduce((s, c) => s + c.inputTokens, 0);
+    const outputTokens = calls.reduce((s, c) => s + c.outputTokens, 0);
+    const totalTokens = calls.reduce((s, c) => s + c.totalTokens, 0);
+    const actualCostUsd = Math.round(calls.reduce((s, c) => s + c.costUsd, 0) * 100000) / 100000;
+    return {
+      tier: existing?.tier ?? tierFallback,
+      model: existing?.model ?? call.model,
+      calls,
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      estimatedCostUsd: existing?.estimatedCostUsd ?? estCostUsd,
+      actualCostUsd,
+    };
+  };
+
+  const handleSelectModelTier = (next: ModelTier) => {
+    setModelTier(next);
+    saveModelTier(next);
+  };
+
+  const handleRunVerifier = async (targetRecord?: DissectionRecord) => {
+    const rec = targetRecord ?? record;
+    if (!rec?.ai) return;
+    setIsVerifying(true);
+    setVerifyStatus('Running honesty & contradiction verifier checks...');
+    try {
+      const m = rec.measured;
+      const a = rec.ai;
+      const res = await fetch('/api/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelTier: rec.modelTier ?? modelTier,
+          durationSec: rec.durationSec,
+          measuredSummary: m
+            ? {
+                bpm: m.bpm,
+                cuts: m.cuts.slice(0, 60).map((c) => ({
+                  index: c.index,
+                  timestampSec: c.timestampSec,
+                  offsetMs: c.offsetMs,
+                  onBeat: c.onBeat,
+                })),
+                sync: {
+                  onBeatPercent: m.sync.onBeatPercent,
+                  randomBaselinePercent: m.sync.randomBaselinePercent,
+                  actionPeakOnBeatPercent: m.sync.actionPeakOnBeatPercent,
+                },
+              }
+            : null,
+          aiSummary: {
+            aiEstimatedBpm: a.aiEstimatedBpm ?? rec.youtubeEstimatedBpm ?? null,
+            song: a.song,
+            voice: {
+              hasVoice: a.voice?.hasVoice,
+              spokenLines: (a.voice?.spokenLines ?? []).slice(0, 20),
+            },
+            lyricPhrases: (a.lyricPhrases ?? []).slice(0, 30).map((l) => ({
+              startSec: l.startSec,
+              endSec: l.endSec,
+              text: l.text,
+            })),
+            nonMusicSounds: (a.nonMusicSounds ?? []).slice(0, 25).map((s) => ({
+              timestampSec: s.timestampSec,
+              soundType: s.soundType,
+              description: s.description,
+            })),
+            cutDescriptions: (a.cutDescriptions ?? []).slice(0, 40).map((d) => ({
+              cutIndex: d.cutIndex,
+              audioTrigger: d.audioTrigger,
+              transitionWhy: d.transitionWhy,
+            })),
+            summary: a.summary,
+          },
+        }),
+      });
+      const data = await pollJob(
+        res,
+        (msg) => setVerifyStatus(msg),
+        'Verifier check failed.'
+      );
+      const verification = data.verification as VerificationBundle;
+      const usageCall = data.usageCall as TokenUsageCall | undefined;
+      setRecord((prev) => {
+        if (!prev || prev.id !== rec.id) return prev;
+        const nextUsage = usageCall
+          ? appendUsageCall(prev.tokenUsage, usageCall, prev.modelTier ?? modelTier)
+          : prev.tokenUsage;
+        const updated: DissectionRecord = {
+          ...prev,
+          verification,
+          tokenUsage: nextUsage,
+        };
+        setHistory(saveToHistory(updated));
+        return updated;
+      });
+    } catch (err) {
+      setAiErrorMsg(
+        err instanceof Error
+          ? `Verifier note: ${err.message}`
+          : 'Verifier could not complete.'
+      );
+    } finally {
+      setIsVerifying(false);
+      setVerifyStatus('');
+    }
+  };
+
   const handleGenerateCaseStudy = async (targetRecord?: DissectionRecord) => {
     const rec = targetRecord ?? record;
     if (!rec) return;
     setIsGeneratingCaseStudy(true);
-    setCaseStudyStatus('Building evidence-backed case study & reusable template...');
+    setCaseStudyStatus('Building evidence-cited case study & bar-based template...');
     try {
       const m = rec.measured;
       const ai = rec.ai;
+      const barStarts = m ? m.beatGrid.filter((b) => b.isBarStart) : [];
+      const measuredBars = barStarts.map((b, i) => ({
+        bar: b.bar,
+        startSec: b.timeSec,
+        endSec: i + 1 < barStarts.length ? barStarts[i + 1].timeSec : m?.durationSec ?? rec.durationSec,
+      }));
       const measuredSummary = m
         ? {
             cutsCount: m.cuts.length,
             durationSec: m.durationSec,
             bpm: m.bpm,
-            bars: m.beatGrid.filter((b) => b.isBarStart).length,
+            bars: barStarts.length,
             sync: m.sync,
             loudness: m.loudness,
             drops: m.drops,
@@ -458,6 +602,8 @@ export default function App() {
               onBeat: c.onBeat,
               peak: c.actionPeakSec,
               peakOffsetMs: c.actionPeakOffsetMs,
+              peakBarOffsetMs: c.actionPeakBarOffsetMs,
+              peakLyric: getLyricPhraseAtTime(rec, c.actionPeakSec),
             })),
           }
         : null;
@@ -494,9 +640,11 @@ export default function App() {
           title: rec.title,
           durationSec: rec.durationSec,
           sourceLabel: getRecordSourceLabel(rec),
+          modelTier: rec.modelTier ?? modelTier,
           context: rec.context,
           contextRatios: rec.contextRatios,
           measuredSummary,
+          measuredBars,
           aiSummary,
         }),
       });
@@ -507,9 +655,18 @@ export default function App() {
       );
       const caseStudy = data.caseStudy as CaseStudyBundle;
       const template = data.template as TemplateBundle;
+      const usageCall = data.usageCall as TokenUsageCall | undefined;
       setRecord((prev) => {
         if (!prev || prev.id !== rec.id) return prev;
-        const updated: DissectionRecord = { ...prev, caseStudy, template };
+        const nextUsage = usageCall
+          ? appendUsageCall(prev.tokenUsage, usageCall, prev.modelTier ?? modelTier)
+          : prev.tokenUsage;
+        const updated: DissectionRecord = {
+          ...prev,
+          caseStudy,
+          template,
+          tokenUsage: nextUsage,
+        };
         setHistory(saveToHistory(updated));
         return updated;
       });
@@ -635,10 +792,25 @@ export default function App() {
         .catch(() => undefined);
     }
 
+    const runEst = estimateRunCost(modelTier, {
+      durationSec: measuredBundle.durationSec,
+      fps: Math.max(5, aiFps),
+      hasAudio: Boolean(measuredBundle.loudness),
+      isLinkOnly: false,
+      includeAudioFirst: Boolean(measuredBundle.loudness),
+      includeCaseStudy: true,
+      includeVerifier: true,
+    });
+
     setIsAnnotating(true);
-    setAnnotateStatus(`Preparing Watch + Listen AI (${aiFps} fps, ≤10s windows)...`);
+    setAnnotateStatus(
+      `Preparing ${measuredBundle.loudness ? 'Audio-First + ' : ''}Watch/Listen (${MODEL_OPTIONS[modelTier].modelId}, ${aiFps} fps)...`
+    );
     try {
-      const base64Data = await fileToBase64(file);
+      const [base64Data, wavResult] = await Promise.all([
+        fileToBase64(file),
+        measuredBundle.loudness ? encodeFileAudioToMonoWavBase64(file, 16000) : Promise.resolve(null),
+      ]);
       const res = await fetch('/api/dissect/annotate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -646,6 +818,10 @@ export default function App() {
           fileName: file.name,
           mimeType: file.type || 'video/mp4',
           base64Data,
+          audioBase64Data: wavResult?.base64,
+          audioMimeType: wavResult?.mimeType,
+          hasAudioTrack: Boolean(measuredBundle.loudness),
+          modelTier,
           durationSec: measuredBundle.durationSec,
           fps: Math.max(5, aiFps),
           bpm: measuredBundle.bpm,
@@ -656,7 +832,6 @@ export default function App() {
             offsetMs: c.offsetMs,
             barOffsetMs: c.barOffsetMs,
             actionPeakSec: c.actionPeakSec,
-            onBeat: c.onBeat,
           })),
           measuredBeatGrid: measuredBundle.beatGrid.map((b) => ({
             index: b.index,
@@ -672,17 +847,44 @@ export default function App() {
         'AI annotation failed.'
       );
       const aiBundle = payload.ai as AiAnnotationBundle;
+      const rawUsage = payload.tokenUsage as TokenUsageSummary | undefined;
+      const mergedUsage = rawUsage
+        ? { ...rawUsage, estimatedCostUsd: runEst.estCostUsd }
+        : undefined;
+      const resolvedModelTier = (payload.modelTier as ModelTier | undefined) ?? modelTier;
+      const resolvedModelUsed = (payload.modelUsed as string | undefined) ?? aiBundle.model;
+      const audioFirstCompleted = Boolean(payload.audioFirstCompleted);
+
+      const enrichedAfterAi: DissectionRecord = {
+        ...latestRecord,
+        ai: aiBundle,
+        modelTier: resolvedModelTier,
+        modelUsed: resolvedModelUsed,
+        tokenUsage: mergedUsage,
+        audioFirstCompleted,
+      };
+      latestRecord = enrichedAfterAi;
+
       setRecord((prev) => {
         if (!prev || prev.id !== initialRecord.id) return prev;
-        const updated: DissectionRecord = { ...prev, ai: aiBundle };
+        const updated: DissectionRecord = {
+          ...prev,
+          ai: aiBundle,
+          modelTier: resolvedModelTier,
+          modelUsed: resolvedModelUsed,
+          tokenUsage: mergedUsage,
+          audioFirstCompleted,
+        };
         latestRecord = updated;
         setHistory(saveToHistory(updated));
         return updated;
       });
       setIsAnnotating(false);
       setAnnotateStatus('');
-      // Automatically build the Case Study & Reusable Template once Watch + Listen finishes
-      void handleGenerateCaseStudy({ ...latestRecord, ai: aiBundle });
+
+      // Run Verifier + Case Study & Bar-Based Template sequentially so usage merges cleanly
+      await handleRunVerifier(enrichedAfterAi);
+      await handleGenerateCaseStudy(enrichedAfterAi);
     } catch (err) {
       setAiErrorMsg(
         err instanceof Error
@@ -1049,13 +1251,23 @@ export default function App() {
     setIsYoutubeLoading(true);
     const isShort = /\/shorts\//i.test(trimmed);
     const targetFps = isShort ? 6 : 5;
-    setYoutubeStatus(`Sending YouTube link directly to Gemini (${targetFps} fps video + audio)...`);
+    const ytEst = estimateRunCost(modelTier, {
+      durationSec: isShort ? 30 : 45,
+      fps: targetFps,
+      hasAudio: true,
+      isLinkOnly: true,
+      includeCaseStudy: true,
+      includeVerifier: true,
+    });
+    setYoutubeStatus(
+      `Sending YouTube link directly to ${MODEL_OPTIONS[modelTier].modelId} (${targetFps} fps video + audio)...`
+    );
 
     try {
       const res = await fetch('/api/dissect/youtube', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: trimmed, fps: targetFps }),
+        body: JSON.stringify({ url: trimmed, fps: targetFps, modelTier }),
       });
       const data = (await pollJob(
         res,
@@ -1068,6 +1280,11 @@ export default function App() {
         origin: 'link',
         sourceLabel: 'AI only (link)',
         sourceUrl: data.sourceUrl || trimmed,
+        modelTier: data.modelTier ?? modelTier,
+        modelUsed: data.modelUsed ?? MODEL_OPTIONS[modelTier].modelId,
+        tokenUsage: data.tokenUsage
+          ? { ...data.tokenUsage, estimatedCostUsd: ytEst.estCostUsd }
+          : undefined,
         context: currentContext,
         contextRatios: liveContextRatios,
         caseStudy: null,
@@ -1080,8 +1297,11 @@ export default function App() {
       setResolvedDuration(normalized.durationSec);
       setActiveTab('shots');
       setHistory(saveToHistory(normalized));
-      // Automatically build the Case Study & Reusable Template
-      void handleGenerateCaseStudy(normalized);
+      // Run Verifier + Case Study & Template automatically
+      void (async () => {
+        await handleRunVerifier(normalized);
+        await handleGenerateCaseStudy(normalized);
+      })();
     } catch (err) {
       setErrorShowsFallbackActions(true);
       setErrorMsg(
@@ -1190,6 +1410,20 @@ export default function App() {
 
   const cleanedLink = useMemo(() => cleanAndExtractFirstUrl(urlInput), [urlInput]);
   const parsedYouTubeId = useMemo(() => extractYouTubeVideoIdClient(urlInput), [urlInput]);
+
+  const preRunEstimate = useMemo(
+    () =>
+      estimateRunCost(modelTier, {
+        durationSec: inputMode === 'youtube' ? (/\/shorts\//i.test(urlInput) ? 30 : 45) : 30,
+        fps: inputMode === 'youtube' ? (/\/shorts\//i.test(urlInput) ? 6 : 5) : Math.max(5, aiFps),
+        hasAudio: true,
+        isLinkOnly: inputMode === 'youtube',
+        includeAudioFirst: inputMode !== 'youtube',
+        includeCaseStudy: true,
+        includeVerifier: true,
+      }),
+    [modelTier, inputMode, urlInput, aiFps]
+  );
 
   return (
     <div className="min-h-screen bg-[#0B0D11] text-[#E8ECF2] flex flex-col">
@@ -1446,6 +1680,44 @@ export default function App() {
                     Sensitivity &amp; AI FPS
                   </button>
                 )}
+              </div>
+
+              {/* Model Picker + Pre-Run Estimated Cost Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#0B0D11] border border-white/[0.07]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-mono text-[#788296] uppercase tracking-wide mr-1">
+                    Model
+                  </span>
+                  {MODEL_OPTION_LIST.map((opt) => (
+                    <button
+                      key={opt.tier}
+                      type="button"
+                      onClick={() => handleSelectModelTier(opt.tier)}
+                      title={`${opt.modelId} — ${opt.shortDesc}`}
+                      className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        modelTier === opt.tier
+                          ? 'bg-white/[0.14] text-white border border-amber-500/40'
+                          : 'text-[#8B95A7] hover:text-white border border-transparent'
+                      }`}
+                    >
+                      {opt.label}
+                      <span className="ml-1.5 font-mono text-[10px] text-[#788296] hidden sm:inline">
+                        {opt.tier === 'accurate' ? 'flash' : opt.tier === 'best' ? 'pro' : 'lite'}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2.5 text-[11px] font-mono text-[#94A3B8]">
+                  <span className="text-[#CBD5E1]">{MODEL_OPTIONS[modelTier].modelId}</span>
+                  <span aria-hidden="true">·</span>
+                  <span title="Estimated total input + output tokens for a ~30s reel incl. audio-first, verifier, and case study">
+                    ~{formatTokensCompact(preRunEstimate.estTotalTokens)} tok
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-teal-300 font-semibold">
+                    est. {formatUsd(preRunEstimate.estCostUsd)}
+                  </span>
+                </div>
               </div>
 
               {inputMode === 'upload' ? (
@@ -2007,6 +2279,33 @@ export default function App() {
                       </span>
                     </>
                   )}
+                  {record.tokenUsage && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums text-teal-300" title={`Model: ${record.tokenUsage.model}`}>
+                        {formatTokensCompact(record.tokenUsage.totalTokens)} tok ({formatUsd(record.tokenUsage.actualCostUsd)})
+                      </span>
+                    </>
+                  )}
+                  {record.verification && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWorkspaceView('studio');
+                          setActiveTab('checks');
+                        }}
+                        className={`font-mono cursor-pointer ${
+                          record.verification.flaggedCount > 0 ? 'text-amber-300 hover:text-amber-200' : 'text-teal-300'
+                        }`}
+                      >
+                        {record.verification.flaggedCount === 0
+                          ? 'Checks OK'
+                          : `${record.verification.flaggedCount} check flag${record.verification.flaggedCount > 1 ? 's' : ''}`}
+                      </button>
+                    </>
+                  )}
                   {record.sourceUrl && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -2073,7 +2372,17 @@ export default function App() {
                     <ChevronDown className="w-3.5 h-3.5" />
                   </button>
                   {showExportMenu && (
-                    <div className="absolute right-0 mt-2 w-60 rounded-xl bg-[#161B26] border border-white/[0.12] shadow-2xl py-1.5 z-50 text-xs">
+                    <div className="absolute right-0 mt-2 w-64 rounded-xl bg-[#161B26] border border-white/[0.12] shadow-2xl py-1.5 z-50 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          exportForClaudeJson(record);
+                          setShowExportMenu(false);
+                        }}
+                        className="w-full text-left px-4 py-2 text-amber-300 font-semibold hover:bg-white/[0.06] cursor-pointer border-b border-white/[0.07]"
+                      >
+                        Export for Claude (.json)
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -2154,7 +2463,13 @@ export default function App() {
                 </span>
               </div>
             )}
-            {isGeneratingCaseStudy && !isAnnotating && (
+            {isVerifying && !isAnnotating && (
+              <div className="px-4 py-3 rounded-xl bg-[#12151C] border border-amber-500/30 flex items-center gap-3 text-xs text-amber-200">
+                <Loader2 className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+                <span>{verifyStatus}</span>
+              </div>
+            )}
+            {isGeneratingCaseStudy && !isAnnotating && !isVerifying && (
               <div className="px-4 py-3 rounded-xl bg-[#12151C] border border-teal-500/30 flex items-center gap-3 text-xs text-teal-200">
                 <Loader2 className="w-4 h-4 text-teal-400 animate-spin shrink-0" />
                 <span>{caseStudyStatus}</span>
@@ -2331,6 +2646,13 @@ export default function App() {
                     { id: 'shots', label: 'Shot List' },
                     { id: 'audio', label: 'Beats, Sync & LUFS' },
                     { id: 'layers', label: 'Lyrics, SFX, Actions & Text' },
+                    {
+                      id: 'checks',
+                      label:
+                        record.verification && record.verification.flaggedCount > 0
+                          ? `Checks (${record.verification.flaggedCount})`
+                          : 'Checks',
+                    },
                     { id: 'recipe', label: 'Recipe' },
                   ] as const
                 ).map((tab) => (
@@ -2380,6 +2702,14 @@ export default function App() {
               )}
               {activeTab === 'layers' && (
                 <LayersPanel record={record} onSeek={handleSeek} />
+              )}
+              {activeTab === 'checks' && (
+                <ChecksPanel
+                  record={record}
+                  isVerifying={isVerifying}
+                  onRunVerify={() => void handleRunVerifier()}
+                  onSeek={handleSeek}
+                />
               )}
               {activeTab === 'recipe' && <RecipePanel record={record} />}
             </section>

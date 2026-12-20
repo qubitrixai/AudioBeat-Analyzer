@@ -1,3 +1,6 @@
+import type { ModelTier } from '../utils/models';
+
+export type { ModelTier };
 export type ProvenanceSource = 'measured' | 'ai';
 export type ConfidenceLevel = 'high' | 'med' | 'low';
 export type RecordOrigin = 'upload' | 'tab_capture' | 'local_download' | 'link';
@@ -280,6 +283,8 @@ export interface AiAnnotationBundle {
   overallStyle: string;
   musicMood: string;
   musicalKey: string;
+  /** Rough AI feel only — never replaces measured BPM; used by verifier to flag contradictions. */
+  aiEstimatedBpm?: number | null;
   instruments: string[];
   song: AiSongInfo;
   voice: AiVoiceInfo;
@@ -356,6 +361,7 @@ export interface TemplateBeatSlot {
   second: number;
   timeLabel: string;
   beatBar: string;
+  barNumber?: number;
   lyricPhrase: string;
   actionType: string;
   shotType: string;
@@ -373,9 +379,53 @@ export interface TemplateRule {
 export interface TemplateBundle {
   source: 'ai';
   confidence: ConfidenceLevel;
+  barBased?: boolean;
   beatSheet: TemplateBeatSlot[];
   rules: TemplateRule[];
   adaptedForNiche?: string;
+}
+
+export interface TokenUsageCall {
+  step: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
+export interface TokenUsageSummary {
+  tier: ModelTier;
+  model: string;
+  calls: TokenUsageCall[];
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd?: number;
+  actualCostUsd: number;
+}
+
+export interface VerificationCheckFlag {
+  id: string;
+  severity: 'high' | 'med' | 'low';
+  category: 'bpm' | 'vocals' | 'sync' | 'timing' | 'honesty' | 'evidence' | 'other';
+  title: string;
+  aiClaim: string;
+  measuredTruth: string;
+  timestampSec: number | null;
+  resolution: string;
+  source: 'measured' | 'ai';
+  confidence: ConfidenceLevel;
+}
+
+export interface VerificationBundle {
+  source: 'ai';
+  confidence: ConfidenceLevel;
+  checkedAt: string;
+  passedCount: number;
+  flaggedCount: number;
+  summary: string;
+  flags: VerificationCheckFlag[];
 }
 
 export interface DissectionRecord {
@@ -397,6 +447,11 @@ export interface DissectionRecord {
   ai: AiAnnotationBundle | null;
   caseStudy?: CaseStudyBundle | null;
   template?: TemplateBundle | null;
+  verification?: VerificationBundle | null;
+  modelTier?: ModelTier;
+  modelUsed?: string;
+  tokenUsage?: TokenUsageSummary;
+  audioFirstCompleted?: boolean;
   /** For link-only YouTube analyses where sync/offset/LUFS are NOT measured */
   youtubeEstimatedCuts?: Array<{
     index: number;
